@@ -1,7 +1,9 @@
 """AI client abstraction supporting multiple providers."""
 
+import asyncio
 import os
 import re
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 import httpx
@@ -419,8 +421,33 @@ class AzureOpenAIClient(_OpenAIChatClient):
         super().__init__(config, client)
 
 
+_GEMINI_RETRY_DELAY_RE = re.compile(
+    r"(?:retry in|retryDelay['\"]?\s*:\s*['\"]?)\s*(\d+(?:\.\d+)?)s",
+    re.IGNORECASE,
+)
+
+
+def _is_gemini_rate_limit_error(exc: Exception) -> bool:
+    """Return True for Gemini per-minute 429/RESOURCE_EXHAUSTED errors."""
+    msg = str(exc).lower()
+    if "perday" in msg or "per_day" in msg or "requests per day" in msg:
+        return False
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    return status == 429 or "429" in msg or "resource_exhausted" in msg
+
+
+def _extract_gemini_retry_delay(exc: Exception) -> float:
+    """Extract retry delay in seconds from a Gemini 429 error, with safe padding."""
+    match = _GEMINI_RETRY_DELAY_RE.search(str(exc))
+    if match:
+        return min(max(float(match.group(1)) + 2.0, 5.0), 90.0)
+    return 45.0
+
+
 class GeminiClient(AIClient):
     """Client for Google Gemini models."""
+
+    _MAX_RATE_LIMIT_RETRIES = 4
 
     def __init__(self, config: AIConfig):
         """Initialize Gemini client.
@@ -438,6 +465,18 @@ class GeminiClient(AIClient):
         self.model = config.model
         self.temperature = config.temperature
         self.max_tokens = config.max_tokens
+        self._min_interval = max(float(config.throttle_sec or 0.0), 0.0)
+        self._next_allowed_at: float = 0.0
+        self._rate_lock: Optional[asyncio.Lock] = None
+
+    async def _wait_for_rate_limit(self) -> None:
+        if self._rate_lock is None:
+            self._rate_lock = asyncio.Lock()
+        async with self._rate_lock:
+            now = time.monotonic()
+            if now < self._next_allowed_at:
+                await asyncio.sleep(self._next_allowed_at - now)
+            self._next_allowed_at = time.monotonic() + self._min_interval
 
     async def complete(
         self,
@@ -460,16 +499,40 @@ class GeminiClient(AIClient):
         temperature = self.temperature if temperature is None else temperature
         max_tokens = self.max_tokens if max_tokens is None else max_tokens
 
-        response = await self.client.aio.models.generate_content(
-            model=self.model,
-            contents=user,
-            config=types.GenerateContentConfig(
-                system_instruction=system,
-                temperature=temperature,
-                max_output_tokens=max_tokens,
-                response_mime_type="application/json"
-            )
-        )
+        response = None
+        for attempt in range(1, self._MAX_RATE_LIMIT_RETRIES + 1):
+            await self._wait_for_rate_limit()
+            try:
+                response = await self.client.aio.models.generate_content(
+                    model=self.model,
+                    contents=user,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system,
+                        temperature=temperature,
+                        max_output_tokens=max_tokens,
+                        response_mime_type="application/json"
+                    )
+                )
+                break
+            except Exception as exc:
+                if _is_gemini_rate_limit_error(exc) and attempt < self._MAX_RATE_LIMIT_RETRIES:
+                    delay = _extract_gemini_retry_delay(exc)
+                    logger.warning(
+                        "Gemini rate-limited (429); sleeping %.1fs before retry (%d/%d)",
+                        delay,
+                        attempt,
+                        self._MAX_RATE_LIMIT_RETRIES,
+                    )
+                    if self._rate_lock is None:
+                        self._rate_lock = asyncio.Lock()
+                    async with self._rate_lock:
+                        self._next_allowed_at = max(
+                            self._next_allowed_at,
+                            time.monotonic() + delay,
+                        )
+                    continue
+                raise
+
         usage = getattr(response, "usage_metadata", None)
         if usage is not None:
             total = getattr(usage, "total_token_count", 0) or 0
